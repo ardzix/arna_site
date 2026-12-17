@@ -16,6 +16,16 @@ SERVICE = 'arna_site'
 REPOSITORY = 'arnatechid/arna_site'
 PUBLIC_KEY_TARGET = 'site_sso_public'
 RUNTIME_TARGET = 'site_runtime'
+PG_CA_TARGET = '/run/secrets/arna_pg_vps_ca'
+PG_CA_CONFIG = 'arna-pg-vps-ca-20261215'
+PG_RUNTIME = {
+    'DB_HOST': 'pg-prod.arnatech.internal',
+    'DB_PORT': '15432',
+    'DB_USER': 'arna_site_app',
+    'PGHOSTADDR': '172.18.0.1',
+    'PGSSLMODE': 'verify-full',
+    'PGSSLROOTCERT': PG_CA_TARGET,
+}
 
 
 def private_json(path, value):
@@ -47,6 +57,11 @@ def digest_valid(digest):
 
 
 def validate_configuration(values, old):
+    if any(old.get(key) != value for key, value in PG_RUNTIME.items()) or not old.get('DB_PASSWORD'):
+        raise RuntimeError('Existing ArnaSite runtime does not use the approved PostgreSQL binding')
+    # The active runtime secret owns the database binding after the cutover.
+    # Preserve it when Jenkins supplies the remaining application configuration.
+    values = {**values, **{key: old[key] for key in (*PG_RUNTIME, 'DB_PASSWORD')}}
     required=('SECRET_KEY','DB_NAME','DB_USER','DB_PASSWORD','DB_HOST','ALLOWED_HOSTS','REDIS_URL','ARNA_SSO_BASE_URL')
     if any(not values.get(k) or values[k].startswith('<') for k in required):
         raise RuntimeError('Incomplete arna-site-env credential; preserve the complete runtime configuration')
@@ -103,6 +118,17 @@ def verify_runtime_spec(container_spec, record):
         raise RuntimeError('Runtime secret mounts differ from the tested release')
     if any(s.get('File',{}).get('Mode')!=0o400 for s in mounted) or container_spec.get('Mounts'):
         raise RuntimeError('Runtime secrets must be mounted read-only with mode 0400 and no legacy binds')
+    if postgres_ca(container_spec) != record['postgres_ca']:
+        raise RuntimeError('Runtime PostgreSQL CA differs from the tested release')
+
+
+def postgres_ca(container_spec):
+    configs = [config for config in container_spec.get('Configs', [])
+               if config.get('File', {}).get('Name') == PG_CA_TARGET]
+    if (len(configs) != 1 or configs[0].get('ConfigName') != PG_CA_CONFIG
+            or configs[0]['File'].get('Mode') != 0o444 or not configs[0].get('ConfigID')):
+        raise RuntimeError('Approved PostgreSQL CA config is missing from the live service')
+    return configs[0]
 
 
 def prepare_image(folder, source, commit, tag):
@@ -197,13 +223,17 @@ def build(commit, folder):
 
 
 def gate(folder, record, name, code=None, migration=False):
-    cs=service_info()['Spec']['TaskTemplate']['ContainerSpec']
+    task = service_info()['Spec']['TaskTemplate']
+    ca = postgres_ca(task['ContainerSpec'])
+    if ca != record['postgres_ca']:
+        raise RuntimeError('PostgreSQL CA changed after release preparation')
     manager=run(['docker','info','--format','{{.Swarm.NodeID}}']).strip()
     args=['docker','service','create','--detach=true','--with-registry-auth','--name',name,
           '--restart-condition','none','--limit-memory','384M','--constraint','node.id=='+manager,
           '--entrypoint','python','--env','SITE_RUNTIME_SECRET_PATH=/run/secrets/'+RUNTIME_TARGET]
-    for network in service_info()['Spec']['TaskTemplate']['Networks']:
+    for network in task['Networks']:
         args+=['--network',network['Target']]
+    args += ['--config', 'source=' + ca['ConfigName'] + ',target=' + PG_CA_TARGET + ',mode=0444']
     for key,target in [('runtime',RUNTIME_TARGET),('public',PUBLIC_KEY_TARGET)]:
         args+=['--secret','source='+record['secrets'][key]+',target='+target+',mode=0400']
     args+=[record['digest']]
@@ -237,6 +267,7 @@ def migrate(commit, folder):
     values=json.loads(run(['docker','run','--rm','--network','none','--mount','type=bind,src='+str(folder/'runtime.env')+',dst=/input/runtime.env,readonly','--entrypoint','python',record['digest'],'-c',parse]))
     old=baseline_configuration(baseline['Spec']['TaskTemplate']['ContainerSpec'],ids[0])
     values=validate_configuration(values,old)
+    record['postgres_ca'] = postgres_ca(baseline['Spec']['TaskTemplate']['ContainerSpec'])
     oldkey=run(['docker','exec',ids[0],'python','-c',"import django;django.setup();from django.conf import settings;from pathlib import Path;import sys;sys.stdout.write(Path(settings.SSO_JWT_PUBLIC_KEY_PATH).read_text())"])
     public=(folder/'public.pem').read_text()
     if public.strip()!=oldkey.strip():
@@ -254,7 +285,9 @@ from django.db import connection
 from django.core.management import call_command
 from django.core.cache import cache
 call_command('check')
-with connection.cursor() as cursor:cursor.execute('SELECT 1');cursor.fetchone()
+with connection.cursor() as cursor:
+    cursor.execute('SELECT ssl AND NOT pg_is_in_recovery() FROM pg_stat_ssl WHERE pid = pg_backend_pid()')
+    if cursor.fetchone() != (True,): raise RuntimeError('ArnaSite PostgreSQL TLS primary gate failed')
 cache.get('site-release-readiness-probe')
 print('ArnaSite DB, configuration and Redis verified')"""
     gate(folder,record,'site-validate-'+commit[:12],validate)
@@ -288,7 +321,9 @@ def verify(commit, folder):
 from django.core.management import call_command
 from django.core.cache import cache
 from django.db import connection
-with connection.cursor() as cursor:cursor.execute('SELECT 1');cursor.fetchone()
+with connection.cursor() as cursor:
+    cursor.execute('SELECT ssl AND NOT pg_is_in_recovery() FROM pg_stat_ssl WHERE pid = pg_backend_pid()')
+    if cursor.fetchone() != (True,): raise RuntimeError('ArnaSite PostgreSQL TLS primary gate failed')
 cache.get('site-release-readiness-probe')
 print('ArnaSite DB, schema and Redis verified')"""
     run(['docker','exec',ids[0],'python','-c',code],visible=True)
@@ -315,6 +350,8 @@ def roll(commit, folder):
     if current['Version']['Index']!=baseline['Version']['Index']:
         raise RuntimeError('Production service changed after migration preparation; review before rollout')
     cs=current['Spec']['TaskTemplate']['ContainerSpec']
+    if postgres_ca(cs) != record['postgres_ca']:
+        raise RuntimeError('PostgreSQL CA changed before the rollout')
     args=['docker','service','update','--detach=true','--with-registry-auth','--image',record['digest'],
           '--update-parallelism','1','--update-order','start-first','--update-delay','10s','--update-monitor','60s',
           '--update-failure-action','rollback','--rollback-parallelism','1','--rollback-order','stop-first',
