@@ -15,13 +15,40 @@ loader = importlib.util.module_from_spec(spec);spec.loader.exec_module(loader)
 
 class SiteReleaseTests(unittest.TestCase):
     def config(self):
-        return {'SECRET_KEY':'synthetic','DB_NAME':'synthetic','DB_USER':'postgres','DB_PASSWORD':'synthetic',
-                'DB_HOST':'postgres','DB_PORT':'5432','ALLOWED_HOSTS':'site.arnatech.id','REDIS_URL':'redis://redis/1',
-                'ARNA_SSO_BASE_URL':'https://sso.arnatech.id/api','DEBUG':'false'}
+        return {'SECRET_KEY':'synthetic','DB_NAME':'synthetic','DB_PASSWORD':'synthetic',
+                'ALLOWED_HOSTS':'site.arnatech.id','REDIS_URL':'redis://redis/1',
+                'ARNA_SSO_BASE_URL':'https://sso.arnatech.id/api','DEBUG':'false',**release.PG_RUNTIME}
 
     def test_incomplete_or_changed_database_binding_is_rejected(self):
-        for values in ({'DB_HOST':'new'}, {**self.config(),'DB_PASSWORD':'new'}, {**self.config(),'DEBUG':'true'}):
+        for values in ({'DB_HOST':'new'}, {**self.config(),'DB_NAME':'wrong'}, {**self.config(),'DEBUG':'true'}):
             with self.assertRaises(RuntimeError):release.validate_configuration(values,self.config())
+        with self.assertRaises(RuntimeError):
+            release.validate_configuration(self.config(), {**self.config(), 'PGSSLMODE':'disable'})
+
+    def test_jenkins_legacy_database_values_cannot_override_the_active_binding(self):
+        jenkins = {key: value for key, value in self.config().items() if not key.startswith('PG')}
+        jenkins.update(DB_HOST='old-host', DB_PORT='5432', DB_USER='postgres', DB_PASSWORD='old-password')
+        values = release.validate_configuration(jenkins, self.config())
+        for key, expected in release.PG_RUNTIME.items():
+            self.assertEqual(values[key], expected)
+        self.assertEqual(values['DB_PASSWORD'], 'synthetic')
+
+    def test_release_gate_mounts_the_same_postgres_ca_as_the_service(self):
+        ca = {'ConfigName':release.PG_CA_CONFIG,'ConfigID':'synthetic-id',
+              'File':{'Name':release.PG_CA_TARGET,'Mode':0o444}}
+        task = {'ContainerSpec': {'Configs':[ca]},'Networks':[{'Target':'synthetic-network'}]}
+        record = {'postgres_ca':ca,'digest':'test','secrets':{'public':'public-id','runtime':'runtime-id'}}
+        with patch.object(release,'service_info',return_value={'Spec':{'TaskTemplate':task}}), \
+                patch.object(release,'run') as command, patch.object(release,'wait_task'), \
+                patch.object(release.subprocess,'run'):
+            release.gate(Path('/synthetic'),record,'site-gate',code='pass')
+            args = command.call_args.args[0]
+            self.assertIn('source='+release.PG_CA_CONFIG+',target='+release.PG_CA_TARGET+',mode=0444', args)
+            task['ContainerSpec']['Configs'] = []
+            command.reset_mock()
+            with self.assertRaises(RuntimeError):
+                release.gate(Path('/synthetic'),record,'site-gate',migration=True)
+            command.assert_not_called()
 
     def test_full_runtime_is_mounted_and_public_key_is_release_scoped(self):
         values=release.validate_configuration(self.config(),self.config())
