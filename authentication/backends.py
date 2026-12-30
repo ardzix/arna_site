@@ -10,7 +10,8 @@ class SSOUser:
     (e.g. Tenant) either fails or returns stale DB state on unpickle,
     causing DatabaseError on the next request.
     """
-    def __init__(self, user_id, email, org_id, tenant_schema, tenant_name, roles=None, permissions=None, is_owner=False):
+    def __init__(self, user_id, email, org_id, tenant_schema, tenant_name, roles=None, permissions=None, is_owner=False,
+                 token_tenant_id=None, token_type=None, principal_type=None):
         self.id = user_id
         self.email = email
         self.org_id = org_id
@@ -19,6 +20,9 @@ class SSOUser:
         self.roles = roles or []
         self.permissions = permissions or []
         self.is_owner = is_owner
+        self.token_tenant_id = token_tenant_id
+        self.token_type = token_type
+        self.principal_type = principal_type
         self.is_authenticated = True
         self.is_anonymous = False
 

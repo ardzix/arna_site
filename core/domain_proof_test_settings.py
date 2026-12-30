@@ -1,11 +1,11 @@
 # Hermetic no-DB settings: never import deployment .env/settings or real authentication keys.
 SECRET_KEY = "synthetic-settings-only-not-a-receipt-key"
-INSTALLED_APPS = ["django.contrib.auth", "django.contrib.contenttypes", "django_tenants", "core"]
+INSTALLED_APPS = ["django.contrib.auth", "django.contrib.contenttypes", "django_tenants", "core", "ai_helper"]
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 DATABASE_ROUTERS = ["django_tenants.routers.TenantSyncRouter"]
 TENANT_MODEL = "core.Tenant"
 TENANT_DOMAIN_MODEL = "core.Domain"
-TENANT_APPS = ["core"]
+TENANT_APPS = ["core", "ai_helper"]
 SHARED_APPS = ["django_tenants", "core"]
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True

@@ -7,8 +7,7 @@ import requests as http
 from django.conf import settings
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
-from django.db.models import Q
-from django.core.cache import cache
+from django.db import IntegrityError, transaction
 from django_tenants.utils import schema_context
 from rest_framework.generics import ListAPIView, RetrieveAPIView
 from rest_framework.views import APIView
@@ -24,6 +23,7 @@ from core.domain_proof_scope import is_pilot_host
 from core.models import Template, TemplatePage, TemplateSection, TemplateBlock, TemplateListItem, Tenant, Domain
 from core.serializers import (
     TemplateSerializer,
+    TenantTemplateSerializer,
     TemplateWriteSerializer,
     TemplateManualCreateSerializer,
     TenantRegistrationSerializer,
@@ -42,10 +42,13 @@ from core.commerce import (
 from core.limits import (
     fetch_runtime_entitlements,
     assert_max_websites,
-    assert_max_templates,
     assert_custom_domain_enabled,
     assert_template_manual_creation_enabled,
     LimitError,
+)
+from core.template_ownership import (
+    TemplateLimitError, owner_fields, require_template_tenant, template_creation, template_error,
+    template_limits, visible_templates,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,11 +152,10 @@ class ApplyTemplateView(APIView):
         if not template_id:
             return Response({"error": "template_id is required."}, status=400)
 
-        from django.db import connection
-        tenant = connection.tenant
+        tenant = require_template_tenant(request)
 
         try:
-            apply_template(tenant.schema_name, template_id, overwrite=overwrite)
+            apply_template(tenant.schema_name, template_id, overwrite=overwrite, template_reader=tenant)
         except Template.DoesNotExist:
             raise NotFound(detail=f"Template '{template_id}' not found.")
         except ValueError as e:
@@ -770,15 +772,11 @@ class TenantEntitlementRuntimeView(APIView):
         security=[{'Bearer': []}],
     )
     def get(self, request):
-        org_id = str(getattr(request.user, "org_id", "") or "")
+        tenant = require_template_tenant(request)
+        org_id = str(tenant.sso_organization_id)
         token = _extract_bearer(request)
         product_code = getattr(settings, "ARNA_COMMERCE_PRODUCT_CODE", "arna-site")
         key_prefix = getattr(settings, "ARNA_COMMERCE_ENTITLEMENT_KEY_PREFIX", "arnasite.")
-
-        cache_key = f"commerce:runtime-entitlements:{org_id}:{product_code}:{key_prefix}"
-        cached = cache.get(cache_key)
-        if cached:
-            return Response(cached, status=200)
 
         try:
             payload = CommerceClient(token).runtime_entitlements(
@@ -786,12 +784,10 @@ class TenantEntitlementRuntimeView(APIView):
                 product_code=product_code,
                 key_prefix=key_prefix,
             )
-        except CommerceClientError as exc:
-            return Response({"error": str(exc)}, status=502)
+        except (CommerceClientError, http.RequestException):
+            return template_error("template_entitlements_unavailable", "Could not verify package entitlements.", 502)
 
-        ttl = int(getattr(settings, "ARNA_COMMERCE_ENTITLEMENT_CACHE_TTL", 300))
-        cache.set(cache_key, payload, timeout=ttl)
-        return Response(payload, status=200)
+        return Response(payload, status=200, headers={"Cache-Control": "private, no-store"})
 
 
 class TenantPremiumCheckoutView(APIView):
@@ -1150,18 +1146,12 @@ class PublicDomainResolveView(APIView):
 
 # ─── Tenant Template Management ───────────────────────────────────────────────
 
-def _current_schema():
-    """_current_schema helper."""
-    from django.db import connection
-    return connection.tenant.schema_name
-
-
 _template_browse_responses = {
-    200: openapi.Response('Daftar template.', schema=TemplateSerializer(many=True)),
+    200: openapi.Response('Daftar template.', schema=TenantTemplateSerializer(many=True)),
 }
 
 _template_write_responses = {
-    201: openapi.Response('Template berhasil dibuat.', schema=TemplateSerializer()),
+    201: openapi.Response('Template berhasil dibuat.', schema=TenantTemplateSerializer()),
     400: openapi.Response('Input tidak valid.'),
     403: openapi.Response('Hanya admin/owner.'),
 }
@@ -1205,21 +1195,19 @@ class TenantTemplateListCreateView(APIView):
         security=[{'Bearer': []}],
     )
     def get(self, request):
-        schema = _current_schema()
+        tenant = require_template_tenant(request)
+        owner = owner_fields(tenant)
         visibility = request.query_params.get('visibility')
 
         if visibility == 'public':
             qs = Template.objects.filter(is_active=True, is_published=True)
         elif visibility == 'private':
-            qs = Template.objects.filter(is_active=True, source_tenant_schema=schema,
-                                         is_published=False)
+            qs = Template.objects.filter(is_active=True, is_published=False, **owner)
         else:
-            qs = Template.objects.filter(is_active=True).filter(
-                Q(is_published=True) | Q(source_tenant_schema=schema)
-            )
+            qs = Template.objects.filter(visible_templates(tenant), is_active=True)
 
         qs = qs.prefetch_related('pages__sections__blocks__list_items')
-        return Response(TemplateSerializer(qs, many=True).data)
+        return Response(TenantTemplateSerializer(qs, many=True, context={"owner": owner}).data)
 
     @swagger_auto_schema(
         operation_summary='Buat template baru (private)',
@@ -1228,30 +1216,31 @@ class TenantTemplateListCreateView(APIView):
         security=[{'Bearer': []}],
     )
     def post(self, request):
-        schema = _current_schema()
-        org_id = str(getattr(request.user, "org_id", "") or "")
+        tenant = require_template_tenant(request)
+        org_id = str(tenant.sso_organization_id)
         token = _extract_bearer(request)
         try:
             entitlements = fetch_runtime_entitlements(org_id, token)
             assert_template_manual_creation_enabled(entitlements)
-            current_templates = Template.objects.filter(
-                is_active=True,
-                source_tenant_schema=schema,
-            ).count()
-            assert_max_templates(entitlements, current_templates)
-        except CommerceClientError as exc:
-            return Response({"error": f"Failed reading package entitlements: {exc}"}, status=502)
-        except LimitError as e:
-            return Response({"error": str(e)}, status=403)
+        except (CommerceClientError, http.RequestException):
+            return template_error("template_entitlements_unavailable", "Could not verify package entitlements.", 502)
+        except LimitError:
+            return template_error("template_manual_creation_disabled",
+                                  "Manual template creation is disabled for this workspace's package.")
 
         serializer = TemplateManualCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        template = serializer.save(
-            is_published=False,
-            source_tenant_schema=schema,
-        )
+        try:
+            with template_creation(tenant, template_limits(entitlements), len(serializer.validated_data["pages"])) as source:
+                template = serializer.save(is_published=False, **source)
+        except TemplateLimitError as exc:
+            return template_error(exc.code, str(exc))
+        except IntegrityError:
+            if Template.objects.filter(slug=serializer.validated_data["slug"]).exists():
+                return template_error("template_slug_conflict", "This template slug is already in use.", 409)
+            raise
         return Response(
-            TemplateSerializer(template).data,
+            TenantTemplateSerializer(template, context={"owner": owner_fields(tenant)}).data,
             status=201,
         )
 
@@ -1260,8 +1249,7 @@ class TenantTemplateDetailView(APIView):
     """
     Detail, update, atau hapus template milik tenant ini.
 
-    Hanya template yang `source_tenant_schema` == schema tenant aktif
-    yang bisa diubah/dihapus. Template sistem (null) tidak bisa diedit.
+    Hanya pemilik template yang bisa mengubah atau menghapusnya.
 
     **Permission:** semua member bisa GET. Admin/owner untuk PATCH/DELETE.
     """
@@ -1270,37 +1258,37 @@ class TenantTemplateDetailView(APIView):
             return [IsAuthenticated(), IsTenantMember(), (IsTenantAdmin | IsTenantOwner)()]
         return [IsAuthenticated(), IsTenantMember()]
 
-    def _get_owned_template(self, pk):
-        schema = _current_schema()
-        return get_object_or_404(Template, pk=pk, source_tenant_schema=schema, is_active=True)
+    def _get_owned_template(self, tenant, pk):
+        return get_object_or_404(Template.objects.select_for_update(), pk=pk, is_active=True, **owner_fields(tenant))
 
     @swagger_auto_schema(
         operation_summary='Detail template',
-        responses={200: openapi.Response('', schema=TemplateSerializer())},
+        responses={200: openapi.Response('', schema=TenantTemplateSerializer())},
         security=[{'Bearer': []}],
     )
     def get(self, request, pk):
-        schema = _current_schema()
-        from django.db.models import Q
+        tenant = require_template_tenant(request)
         template = get_object_or_404(
             Template.objects.prefetch_related('pages__sections__blocks__list_items'),
-            Q(is_published=True) | Q(source_tenant_schema=schema),
+            visible_templates(tenant),
             pk=pk, is_active=True,
         )
-        return Response(TemplateSerializer(template).data)
+        return Response(TenantTemplateSerializer(template, context={"owner": owner_fields(tenant)}).data)
 
     @swagger_auto_schema(
         operation_summary='Update template milik saya',
         request_body=TemplateWriteSerializer,
-        responses={200: openapi.Response('', schema=TemplateSerializer())},
+        responses={200: openapi.Response('', schema=TenantTemplateSerializer())},
         security=[{'Bearer': []}],
     )
+    @transaction.atomic
     def patch(self, request, pk):
-        template = self._get_owned_template(pk)
+        tenant = require_template_tenant(request)
+        template = self._get_owned_template(tenant, pk)
         serializer = TemplateWriteSerializer(template, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        return Response(TemplateSerializer(template).data)
+        return Response(TenantTemplateSerializer(template, context={"owner": owner_fields(tenant)}).data)
 
     @swagger_auto_schema(
         operation_summary='Hapus template milik saya',
@@ -1310,8 +1298,9 @@ class TenantTemplateDetailView(APIView):
         },
         security=[{'Bearer': []}],
     )
+    @transaction.atomic
     def delete(self, request, pk):
-        template = self._get_owned_template(pk)
+        template = self._get_owned_template(require_template_tenant(request), pk)
         if template.is_published:
             return Response(
                 {"error": "Template yang sudah dipublish tidak bisa dihapus langsung. "
@@ -1329,16 +1318,16 @@ class TenantTemplatePublishView(APIView):
     - **POST** → publish (`is_published=True`): template muncul di `GET /templates/`.
     - **DELETE** → unpublish (`is_published=False`): template disembunyikan dari katalog.
 
-    Hanya pemilik template (`source_tenant_schema` == schema aktif) yang bisa melakukan ini.
+    Hanya pemilik template yang bisa melakukan ini.
 
     **Permission:** admin/owner.
     """
     def get_permissions(self):
         return [IsAuthenticated(), IsTenantMember(), (IsTenantAdmin | IsTenantOwner)()]
 
-    def _get_owned(self, pk):
-        schema = _current_schema()
-        return get_object_or_404(Template, pk=pk, source_tenant_schema=schema, is_active=True)
+    def _get_owned(self, request, pk):
+        tenant = require_template_tenant(request)
+        return get_object_or_404(Template.objects.select_for_update(), pk=pk, is_active=True, **owner_fields(tenant))
 
     @swagger_auto_schema(
         operation_summary='Publish template ke katalog global',
@@ -1346,8 +1335,9 @@ class TenantTemplatePublishView(APIView):
         request_body=openapi.Schema(type=openapi.TYPE_OBJECT),
         security=[{'Bearer': []}],
     )
+    @transaction.atomic
     def post(self, request, pk):
-        template = self._get_owned(pk)
+        template = self._get_owned(request, pk)
         template.is_published = True
         template.save(update_fields=['is_published'])
         return Response({'status': 'published', 'is_published': True})
@@ -1357,8 +1347,9 @@ class TenantTemplatePublishView(APIView):
         responses=_publish_responses,
         security=[{'Bearer': []}],
     )
+    @transaction.atomic
     def delete(self, request, pk):
-        template = self._get_owned(pk)
+        template = self._get_owned(request, pk)
         template.is_published = False
         template.save(update_fields=['is_published'])
         return Response({'status': 'unpublished', 'is_published': False})
