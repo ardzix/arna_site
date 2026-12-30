@@ -2,6 +2,7 @@
 from django.shortcuts import get_object_or_404
 
 import uuid
+from requests import RequestException
 from django.db.models import Q
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -15,6 +16,7 @@ from django.utils import timezone
 from authentication.permissions import IsTenantMember, IsTenantAdmin, IsTenantOwner
 from ai_helper.models import AICopilotSession, AIGenerationDraft, AIAsyncJob
 from core.models import Template
+from core.template_ownership import require_template_tenant, template_error, template_limits, visible_templates
 from core.commerce import CommerceClientError
 from core.limits import (
     fetch_runtime_entitlements,
@@ -95,6 +97,14 @@ def _scoped_job_or_404(request, job_id):
         ),
         id=job_id,
     )
+
+
+def _require_site_template(tenant, template_id, source):
+    if source == "template_draft_id":
+        get_object_or_404(AIGenerationDraft, pk=template_id, draft_type=AIGenerationDraft.TYPE_TEMPLATE,
+                          session__tenant_slug=tenant.slug, session__organization_id=tenant.sso_organization_id)
+    else:
+        get_object_or_404(Template, visible_templates(tenant), pk=template_id, is_active=True)
 
 
 class AISessionListCreateView(APIView):
@@ -196,8 +206,13 @@ class AISessionListCreateView(APIView):
         security=[{'Bearer': []}],
     )
     def post(self, request):
+        tenant = require_template_tenant(request)
         serializer = AICopilotSessionCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        metadata = serializer.validated_data.get('metadata', {})
+        if serializer.validated_data['mode'] == AICopilotSession.MODE_SITE:
+            _require_site_template(tenant, serializer.validated_data['selected_template_id'],
+                                   metadata.get('template_source'))
 
         user = request.user
         session = AICopilotSession.objects.create(
@@ -209,11 +224,11 @@ class AISessionListCreateView(APIView):
             llm_model=serializer.validated_data.get('llm_model', ''),
             title=serializer.validated_data.get('title', ''),
             selected_template_id=serializer.validated_data.get('selected_template_id'),
-            metadata=serializer.validated_data.get('metadata', {}),
+            metadata=metadata,
             created_by_user_id=str(getattr(user, 'id', '')),
             created_by_email=getattr(user, 'email', ''),
-            tenant_slug=str(getattr(connection.tenant, "slug", "") or ""),
-            organization_id=str(getattr(user, "org_id", "") or ""),
+            tenant_slug=tenant.slug,
+            organization_id=tenant.sso_organization_id,
         )
         return Response(AICopilotSessionListSerializer(session).data, status=201)
 
@@ -457,7 +472,10 @@ class AISessionGenerateView(APIView):
         security=[{'Bearer': []}],
     )
     def post(self, request, session_id):
+        tenant = require_template_tenant(request)
         session = _scoped_session_or_404(request, session_id)
+        if session.mode == AICopilotSession.MODE_SITE:
+            _require_site_template(tenant, session.selected_template_id, (session.metadata or {}).get('template_source'))
         req = AIGenerateRequestSerializer(data=request.data)
         req.is_valid(raise_exception=True)
         auth_header = request.META.get("HTTP_AUTHORIZATION", "")
@@ -574,6 +592,7 @@ class AISessionPublishView(APIView):
         security=[{'Bearer': []}],
     )
     def post(self, request, session_id):
+        tenant = require_template_tenant(request)
         session = _scoped_session_or_404(request, session_id)
         req = AIPublishRequestSerializer(data=request.data)
         req.is_valid(raise_exception=True)
@@ -582,6 +601,18 @@ class AISessionPublishView(APIView):
             return Response({'error': 'template_draft_id is required for template mode.'}, status=400)
         if session.mode == AICopilotSession.MODE_SITE and not req.validated_data.get('site_content_draft_id'):
             return Response({'error': 'site_content_draft_id is required for site mode.'}, status=400)
+
+        limits = None
+        if session.mode == AICopilotSession.MODE_TEMPLATE:
+            token = request.auth
+            try:
+                entitlements = fetch_runtime_entitlements(str(tenant.sso_organization_id), token)
+                assert_template_generation_enabled(entitlements)
+                limits = template_limits(entitlements)
+            except (CommerceClientError, RequestException):
+                return template_error("template_entitlements_unavailable", "Could not verify package entitlements.", 502)
+            except LimitError:
+                return template_error("template_generation_disabled", "AI template generation is disabled for this package.")
 
         existing = AIAsyncJob.objects.filter(
             session=session,
@@ -602,7 +633,13 @@ class AISessionPublishView(APIView):
             session=session,
             operation=AIAsyncJob.OP_PUBLISH,
             status=AIAsyncJob.STATUS_ASKING,
-            input_json=_json_safe(req.validated_data),
+            input_json={
+                **_json_safe(req.validated_data),
+                "publish_scope": {
+                    "tenant_id": str(tenant.public_id), "organization_id": str(tenant.sso_organization_id),
+                    "template_limits": limits,
+                },
+            },
         )
         try:
             q_id = async_task('ai_helper.tasks.run_ai_job', str(job.id), connection.schema_name)

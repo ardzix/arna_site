@@ -135,6 +135,18 @@ class TemplateWriteSerializer(serializers.ModelSerializer):
         return value
 
 
+class TenantTemplateSerializer(TemplateSerializer):
+    is_owned = serializers.SerializerMethodField()
+
+    class Meta(TemplateSerializer.Meta):
+        fields = [*TemplateSerializer.Meta.fields, 'is_owned']
+
+    def get_is_owned(self, template):
+        owner = self.context['owner']
+        return (template.source_tenant_id == owner['source_tenant_id']
+                and template.source_organization_id == owner['source_organization_id'])
+
+
 class TemplateListItemWriteSerializer(serializers.Serializer):
     """TemplateListItemWriteSerializer class."""
     title = serializers.CharField(required=False, allow_blank=True, default="")

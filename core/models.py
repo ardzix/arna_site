@@ -122,10 +122,9 @@ class Template(models.Model):
     """
     Master template yang bisa di-clone ke tenant.
 
-    - `source_tenant_schema=None`  → template bawaan sistem
-    - `source_tenant_schema='xyz'` → dibuat oleh tenant xyz
-    - `is_published=True`          → tampil di katalog publik `/templates/`
-    - `is_published=False`         → draft private milik tenant
+    A verified tenant and organization own a template together. A missing
+    owner identifies a system template or unresolved legacy record.
+    Active, published templates appear in the public catalog.
     """
     id          = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name        = models.CharField(max_length=255)
@@ -140,11 +139,20 @@ class Template(models.Model):
     )
     source_tenant_schema = models.CharField(
         max_length=63, null=True, blank=True, db_index=True,
-        help_text="Schema tenant yang membuat template ini. Null = template sistem.",
+        help_text="Legacy source schema, retained for migration and API compatibility.",
     )
+    source_tenant_id = models.UUIDField(null=True, editable=False)
+    source_organization_id = models.UUIDField(null=True, editable=False)
 
     class Meta:
         app_label = "core"
+        indexes = [models.Index(fields=("source_organization_id", "source_tenant_id", "is_active"),
+                                name="core_template_scope_active")]
+        constraints = [models.CheckConstraint(
+            check=(models.Q(source_tenant_id__isnull=True, source_organization_id__isnull=True)
+                       | models.Q(source_tenant_id__isnull=False, source_organization_id__isnull=False)),
+            name="core_template_complete_owner",
+        )]
 
     def __str__(self):
         return self.name

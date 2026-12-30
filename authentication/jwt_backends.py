@@ -70,7 +70,7 @@ class ArnaJWTAuthentication(BaseAuthentication):
             return None
 
         token = auth_header.split(" ", 1)[1]
-        cache_key = f"sso_jwt_user:{hashlib.sha256(token.encode()).hexdigest()}"
+        cache_key = f"sso_jwt_user_v2:{hashlib.sha256(token.encode()).hexdigest()}"
 
         try:
             cached = cache.get(cache_key)
@@ -113,7 +113,10 @@ class ArnaJWTAuthentication(BaseAuthentication):
             tenant_name=(tenant.name if tenant else ""),
             roles=claims.get("roles", []),
             permissions=claims.get("permissions", []),
-            is_owner=claims.get("is_owner", False)
+            is_owner=claims.get("is_owner", False),
+            token_tenant_id=claims.get("tenant_id"),
+            token_type=claims.get("token_type"),
+            principal_type=claims.get("principal_type"),
         )
 
         try:

@@ -169,17 +169,21 @@ def generate_drafts(session: AICopilotSession):
     return validation_reports
 
 
-def publish_template_from_draft(session: AICopilotSession, template_draft_id, fe_guide_draft_id=None):
+def publish_template_from_draft(session: AICopilotSession, template_draft_id, fe_guide_draft_id=None, *, tenant, limits):
     """Publish a template draft into Template* models in current tenant context."""
+    from core.template_ownership import template_creation
+
     if session.mode != AICopilotSession.MODE_TEMPLATE:
         raise CopilotServiceError('Session mode must be template for template publishing.')
+    if (session.organization_id != tenant.sso_organization_id or session.tenant_slug != tenant.slug):
+        raise CopilotServiceError('Template draft is outside the verified website workspace.')
 
     t_draft = get_object_or_404(AIGenerationDraft, id=template_draft_id, session=session, draft_type=AIGenerationDraft.TYPE_TEMPLATE)
     payload = t_draft.payload_json
 
     validate_payload('template.schema.json', payload)
 
-    with transaction.atomic():
+    with template_creation(tenant, limits, len(payload['pages'])) as source:
         template = Template.objects.create(
             name=payload['name'],
             slug=payload['slug'],
@@ -188,7 +192,7 @@ def publish_template_from_draft(session: AICopilotSession, template_draft_id, fe
             category=payload.get('category', ''),
             is_active=True,
             is_published=False,
-            source_tenant_schema=_current_schema(),
+            **source,
         )
 
         for p in payload['pages']:
@@ -324,12 +328,6 @@ def publish_site_content_from_draft(session: AICopilotSession, site_content_draf
         session.save(update_fields=['status', 'updated_at'])
 
     return {'status': 'published'}
-
-
-def _current_schema():
-    """_current_schema helper."""
-    from django.db import connection
-    return connection.tenant.schema_name
 
 
 def generate_brainstorm_reply(session: AICopilotSession):

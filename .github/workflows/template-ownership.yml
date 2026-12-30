@@ -1,0 +1,59 @@
+name: Template ownership PostgreSQL
+
+on:
+  pull_request:
+    paths:
+      - 'core/**'
+      - 'ai_helper/**'
+      - 'authentication/**'
+      - 'config/**'
+      - 'requirements.txt'
+      - '.github/workflows/template-ownership.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  template-ownership:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_DB: site_template_ci
+          POSTGRES_USER: site_template_ci
+          POSTGRES_PASSWORD: disposable-ci
+        ports:
+          - 55441:5432
+        options: >-
+          --health-cmd "pg_isready -U site_template_ci -d site_template_ci"
+          --health-interval 4s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings
+      PYTHONDONTWRITEBYTECODE: "1"
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55441"
+      DB_NAME: site_template_ci
+      DB_USER: site_template_ci
+      DB_PASSWORD: disposable-ci
+      ARNA_COMMERCE_BASE_URL: http://127.0.0.1:1/api/v1
+      ARNA_SSO_BASE_URL: http://127.0.0.1:1/api
+      SECRET_KEY: disposable-ci-only
+      PUBLIC_DOMAIN_NAME: localhost
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install Django test dependencies
+        run: |
+          sed '/^uwsgi==/Id' requirements.txt > "$RUNNER_TEMP/test-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/test-requirements.txt"
+      - name: Check template migration and PostgreSQL behavior
+        run: |
+          python manage.py check
+          python manage.py makemigrations core ai_helper --check --dry-run
+          python manage.py test core.test_template_ownership_postgres --noinput -v 2

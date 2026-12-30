@@ -2,6 +2,7 @@
 from django.db import transaction
 
 from core.models import Template
+from core.template_ownership import visible_templates
 from sites.models import Page, Section, ContentBlock, ListItem
 
 
@@ -11,7 +12,7 @@ def _current_tenant_id():
     return getattr(tenant, "public_id", None)
 
 
-def apply_template(tenant_schema: str, template_id: str, overwrite: bool = False):
+def apply_template(tenant_schema: str, template_id: str, overwrite: bool = False, *, template_reader=None):
     """
     Clone template master (public schema) ke tenant schema yang aktif.
 
@@ -34,12 +35,14 @@ def apply_template(tenant_schema: str, template_id: str, overwrite: bool = False
         Template.DoesNotExist: template tidak ditemukan.
         ValueError: konten sudah ada dan overwrite=False.
     """
-    template = Template.objects.prefetch_related(
-        "pages__sections__blocks__list_items",
-        "sections__blocks__list_items",
-    ).get(id=template_id)
-
     with transaction.atomic():
+        templates = Template.objects.select_for_update()
+        if template_reader is not None:
+            templates = templates.filter(visible_templates(template_reader), is_active=True)
+        template = templates.prefetch_related(
+            "pages__sections__blocks__list_items",
+            "sections__blocks__list_items",
+        ).get(id=template_id)
         tenant_id = _current_tenant_id()
         has_content = (
             Page.objects.filter(tenant_id=tenant_id).exists()
