@@ -36,9 +36,12 @@ def auto_seed_public_tenant(sender, **kwargs):
     )
 
     if created:
-        template, _ = Template.objects.get_or_create(name='Modern Business', slug='modern-business')
-        section, _ = TemplateSection.objects.get_or_create(template=template, type='hero', order=1)
-        TemplateBlock.objects.get_or_create(section=section, title='Welcome to our Business', order=1)
+        template, _ = Template.objects.get_or_create(
+            slug='modern-business', is_published=True, defaults={'name': 'Modern Business'},
+        )
+        if template.source_tenant_schema is None and template.source_tenant_id is None:
+            section, _ = TemplateSection.objects.get_or_create(template=template, type='hero', order=1)
+            TemplateBlock.objects.get_or_create(section=section, title='Welcome to our Business', order=1)
 
 
 class CoreConfig(AppConfig):

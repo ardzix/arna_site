@@ -36,19 +36,19 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("Public tenant already exists."))
 
         template, template_created = Template.objects.get_or_create(
-            name='Modern Business',
-            slug='modern-business',
+            slug='modern-business', is_published=True, defaults={'name': 'Modern Business'},
         )
-        section, _ = TemplateSection.objects.get_or_create(
-            template=template,
-            type='hero',
-            order=1,
-        )
-        TemplateBlock.objects.get_or_create(
-            section=section,
-            title='Welcome to our Business',
-            order=1,
-        )
+        if template.source_tenant_schema is None and template.source_tenant_id is None:
+            section, _ = TemplateSection.objects.get_or_create(
+                template=template,
+                type='hero',
+                order=1,
+            )
+            TemplateBlock.objects.get_or_create(
+                section=section,
+                title='Welcome to our Business',
+                order=1,
+            )
         if template_created:
             self.stdout.write(self.style.SUCCESS("Created Dummy Master Template."))
         else:

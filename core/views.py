@@ -7,7 +7,7 @@ import requests as http
 from django.conf import settings
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from django_tenants.utils import schema_context
 from rest_framework.generics import ListAPIView, RetrieveAPIView
 from rest_framework.views import APIView
@@ -47,8 +47,8 @@ from core.limits import (
     LimitError,
 )
 from core.template_ownership import (
-    TemplateLimitError, owner_fields, require_template_tenant, template_creation, template_error,
-    template_limits, visible_templates,
+    TemplateLimitError, TemplateSlugConflict, handle_template_slug_conflict, owner_fields,
+    require_template_tenant, template_creation, template_error, template_limits, visible_templates,
 )
 
 logger = logging.getLogger(__name__)
@@ -1154,6 +1154,7 @@ _template_write_responses = {
     201: openapi.Response('Template berhasil dibuat.', schema=TenantTemplateSerializer()),
     400: openapi.Response('Input tidak valid.'),
     403: openapi.Response('Hanya admin/owner.'),
+    409: openapi.Response('Slug template sudah dipakai di workspace yang sama.'),
 }
 
 _publish_responses = {
@@ -1161,6 +1162,7 @@ _publish_responses = {
          examples={'application/json': {'status': 'published', 'is_published': True}}),
     403: openapi.Response('Bukan pemilik template ini.'),
     404: openapi.Response('Template tidak ditemukan.'),
+    409: openapi.Response('Slug template sudah dipakai di katalog publik.'),
 }
 
 
@@ -1233,12 +1235,10 @@ class TenantTemplateListCreateView(APIView):
         try:
             with template_creation(tenant, template_limits(entitlements), len(serializer.validated_data["pages"])) as source:
                 template = serializer.save(is_published=False, **source)
+        except TemplateSlugConflict as exc:
+            return template_error(exc.code, str(exc), 409)
         except TemplateLimitError as exc:
             return template_error(exc.code, str(exc))
-        except IntegrityError:
-            if Template.objects.filter(slug=serializer.validated_data["slug"]).exists():
-                return template_error("template_slug_conflict", "This template slug is already in use.", 409)
-            raise
         return Response(
             TenantTemplateSerializer(template, context={"owner": owner_fields(tenant)}).data,
             status=201,
@@ -1278,7 +1278,10 @@ class TenantTemplateDetailView(APIView):
     @swagger_auto_schema(
         operation_summary='Update template milik saya',
         request_body=TemplateWriteSerializer,
-        responses={200: openapi.Response('', schema=TenantTemplateSerializer())},
+        responses={
+            200: openapi.Response('', schema=TenantTemplateSerializer()),
+            409: openapi.Response('Slug template sudah dipakai.'),
+        },
         security=[{'Bearer': []}],
     )
     @transaction.atomic
@@ -1287,7 +1290,11 @@ class TenantTemplateDetailView(APIView):
         template = self._get_owned_template(tenant, pk)
         serializer = TemplateWriteSerializer(template, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        try:
+            with handle_template_slug_conflict():
+                serializer.save()
+        except TemplateSlugConflict as exc:
+            return template_error(exc.code, str(exc), 409)
         return Response(TenantTemplateSerializer(template, context={"owner": owner_fields(tenant)}).data)
 
     @swagger_auto_schema(
@@ -1338,8 +1345,12 @@ class TenantTemplatePublishView(APIView):
     @transaction.atomic
     def post(self, request, pk):
         template = self._get_owned(request, pk)
-        template.is_published = True
-        template.save(update_fields=['is_published'])
+        try:
+            with handle_template_slug_conflict():
+                template.is_published = True
+                template.save(update_fields=['is_published'])
+        except TemplateSlugConflict as exc:
+            return template_error(exc.code, str(exc), 409)
         return Response({'status': 'published', 'is_published': True})
 
     @swagger_auto_schema(
