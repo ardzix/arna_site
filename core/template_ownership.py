@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from uuid import UUID, uuid4
 
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django_tenants.utils import schema_context
 from rest_framework.exceptions import PermissionDenied
@@ -57,8 +57,26 @@ class TemplateLimitError(Exception):
         super().__init__(detail)
 
 
+class TemplateSlugConflict(TemplateLimitError):
+    pass
+
+
 def template_error(code, detail, status=403):
     return Response({"error": code, "detail": detail, "request_id": str(uuid4())}, status=status)
+
+
+@contextmanager
+def handle_template_slug_conflict():
+    try:
+        with transaction.atomic():
+            yield
+    except IntegrityError as exc:
+        constraint = getattr(getattr(exc.__cause__, "diag", None), "constraint_name", None)
+        if constraint == "core_template_owner_slug":
+            raise TemplateSlugConflict("template_slug_conflict", "This workspace already uses this template slug.") from None
+        if constraint == "core_template_public_slug":
+            raise TemplateSlugConflict("template_public_slug_conflict", "The public catalog already uses this template slug.") from None
+        raise
 
 
 @contextmanager
@@ -67,7 +85,7 @@ def template_creation(tenant, limits, page_count):
     if page_limit > 0 and page_count > page_limit:
         raise TemplateLimitError("template_pages_limit_exceeded", f"This package allows {page_limit} pages per template.")
 
-    with transaction.atomic():
+    with handle_template_slug_conflict():
         # The Tenant row is stable across deployments and independent of a shared schema.
         with schema_context("public"):
             current = Tenant.objects.select_for_update().filter(

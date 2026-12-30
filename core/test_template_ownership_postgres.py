@@ -174,6 +174,79 @@ class TemplateOwnershipPostgresTests(TransactionTestCase):
         response = self.request("POST", "/api/templates/", self.a, self.body("sixth"))
         self.assertEqual(response.json()["error"], "template_quota_exceeded")
 
+    def test_private_slug_is_scoped_and_public_slug_is_unique(self):
+        Template.objects.create(name="Unknown legacy", slug="same-slug", source_tenant_schema=self.schema,
+                                is_published=False)
+        a = self.request("POST", "/api/templates/", self.a, self.body("same-slug"))
+        b = self.request("POST", "/api/templates/", self.b, self.body("another-slug"))
+        c = self.request("POST", "/api/templates/", self.c, self.body("same-slug"))
+        self.assertEqual([a.status_code, b.status_code, c.status_code], [201, 201, 201])
+        a_path, b_path, c_path = (f"/api/templates/{response.json()['id']}/" for response in (a, b, c))
+        self.assertEqual(self.request("PATCH", b_path, self.b, {"slug": "same-slug"}).status_code, 200)
+        self.assertEqual(self.request("GET", a_path, self.b).status_code, 404)
+        self.assertEqual(self.request("GET", c_path, self.b).status_code, 404)
+        duplicate = self.request("POST", "/api/templates/", self.b, self.body("same-slug"))
+        self.assertEqual(duplicate.status_code, 409, duplicate.content)
+        self.assertEqual(duplicate.json()["error"], "template_slug_conflict")
+        self.assertEqual(self.request("POST", a_path + "publish/", self.a).status_code, 200)
+        collision = self.request("POST", b_path + "publish/", self.b)
+        self.assertEqual(collision.status_code, 409, collision.content)
+        self.assertEqual(collision.json()["error"], "template_public_slug_conflict")
+        self.assertFalse(self.request("GET", b_path, self.b).json()["is_published"])
+        self.assertEqual(self.request("GET", b_path, self.a).status_code, 404)
+        self.assertEqual(self.request("DELETE", a_path + "publish/", self.a).status_code, 200)
+        self.assertEqual(self.request("POST", b_path + "publish/", self.b).status_code, 200)
+        self.assertEqual(self.request("POST", b_path + "publish/", self.b).status_code, 200)
+        system = Template.objects.get(slug="modern-business", is_published=True)
+        draft = self.request("POST", "/api/templates/", self.a, self.body(system.slug))
+        self.assertEqual(draft.status_code, 201, draft.content)
+        result = self.request("PATCH", b_path, self.b, {"slug": system.slug})
+        self.assertEqual(result.status_code, 409, result.content)
+        self.assertEqual(result.json()["error"], "template_public_slug_conflict")
+        self.assertEqual(self.request("GET", b_path, self.b).json()["slug"], "same-slug")
+
+    def test_concurrent_publish_has_one_global_winner(self):
+        a = self.request("POST", "/api/templates/", self.a, self.body("concurrent-slug"))
+        b = self.request("POST", "/api/templates/", self.b, self.body("concurrent-slug"))
+        self.assertEqual([a.status_code, b.status_code], [201, 201])
+        barrier = Barrier(2, timeout=10)
+
+        def publish(tenant, pk):
+            connections.close_all()
+            try:
+                barrier.wait()
+                response = self.request("POST", f"/api/templates/{pk}/publish/", tenant)
+                return response.status_code, response.json().get("error")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            first, second = (threads.submit(publish, tenant, result.json()["id"])
+                             for tenant, result in ((self.a, a), (self.b, b)))
+            self.assertCountEqual([first.result(timeout=20), second.result(timeout=20)],
+                                  [(200, None), (409, "template_public_slug_conflict")])
+        self.assertEqual(Template.objects.filter(slug="concurrent-slug", is_published=True).count(), 1)
+
+    def test_ai_private_slug_conflict_is_workspace_local_and_redacted(self):
+        self.assertEqual(self.request("POST", "/api/templates/", self.a, self.body("shared-ai-slug")).status_code, 201)
+        for label, tenant in (("allowed", self.b), ("denied", self.a)):
+            session, draft = self.make_draft(tenant, "shared-ai-slug")
+            with tenant_context(tenant):
+                job = AIAsyncJob.objects.create(session=session, operation="publish", input_json={
+                    "template_draft_id": str(draft.pk),
+                    "publish_scope": {"tenant_id": str(tenant.public_id), "organization_id": self.org,
+                                      "template_limits": [5, 10]},
+                })
+            run_ai_job(str(job.pk), self.schema)
+            with tenant_context(tenant):
+                job.refresh_from_db()
+                if label == "allowed":
+                    self.assertEqual(job.status, AIAsyncJob.STATUS_DONE, job.error)
+                else:
+                    self.assertEqual(job.status, AIAsyncJob.STATUS_FAILED, job.error)
+                    self.assertEqual(job.result_json["error"], "template_slug_conflict")
+                    self.assertEqual(job.error, "This workspace already uses this template slug.")
+
     def test_explicit_token_tenant_and_cms_permission(self):
         def token(tenant_id, token_type="access"):
             return jwt.encode({
@@ -289,7 +362,7 @@ class TemplateOwnershipPostgresTests(TransactionTestCase):
     def test_forward_migration_uses_exact_selected_ai_publication_only(self):
         connection.set_schema_to_public()
         previous = [("core", "0009_domain_ownership_proof"), ("ai_helper", "0005_aicopilotsession_tenant_scope")]
-        target = [("core", "0010_template_ownership")]
+        target = [("core", "0011_template_slug_visibility")]
         executor = MigrationExecutor(connection)
         executor.migrate(previous)
         try:
@@ -317,3 +390,11 @@ class TemplateOwnershipPostgresTests(TransactionTestCase):
             self.assertIsNone(Template.objects.get(pk=unknown.pk).source_tenant_id)
         finally:
             MigrationExecutor(connection).migrate(target)
+
+    def test_slug_migration_reverse_is_guarded_when_workspaces_share_a_slug(self):
+        connection.set_schema_to_public()
+        rows = [Template.objects.create(name="Overlap", slug="rollback-safe", is_published=False,
+                                        **owner_fields(tenant)) for tenant in (self.a, self.b)]
+        with self.assertRaisesMessage(RuntimeError, "while workspace slugs overlap"):
+            MigrationExecutor(connection).migrate([("core", "0010_template_ownership")])
+        self.assertEqual(Template.objects.filter(pk__in=[row.pk for row in rows]).count(), 2)

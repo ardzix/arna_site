@@ -121,18 +121,11 @@ class TemplateWriteSerializer(serializers.ModelSerializer):
     Untuk tenant membuat / mengubah template miliknya sendiri.
     `source_tenant_schema` diisi otomatis dari request, tidak dari user input.
     """
+    slug = serializers.SlugField(max_length=Template._meta.get_field("slug").max_length)
+
     class Meta:
         model = Template
         fields = ['name', 'slug', 'description', 'preview_image_url', 'category']
-
-    def validate_slug(self, value):
-        instance = self.instance
-        qs = Template.objects.filter(slug=value)
-        if instance:
-            qs = qs.exclude(pk=instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError("Slug template ini sudah digunakan.")
-        return value
 
 
 class TenantTemplateSerializer(TemplateSerializer):
@@ -188,6 +181,7 @@ class TemplateManualCreateSerializer(serializers.ModelSerializer):
     Create template with full nested structure:
     template -> pages -> sections -> blocks -> items.
     """
+    slug = serializers.SlugField(max_length=Template._meta.get_field("slug").max_length)
     pages = TemplatePageWriteSerializer(many=True)
 
     class Meta:
@@ -200,12 +194,6 @@ class TemplateManualCreateSerializer(serializers.ModelSerializer):
         home_count = sum(1 for p in value if p.get("is_home"))
         if home_count != 1:
             raise serializers.ValidationError("Exactly one page must be marked as is_home=true.")
-        return value
-
-    def validate_slug(self, value):
-        qs = Template.objects.filter(slug=value)
-        if qs.exists():
-            raise serializers.ValidationError("Slug template ini sudah digunakan.")
         return value
 
     @transaction.atomic

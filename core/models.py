@@ -128,7 +128,7 @@ class Template(models.Model):
     """
     id          = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name        = models.CharField(max_length=255)
-    slug        = models.SlugField(unique=True)
+    slug        = models.SlugField()
     description = models.TextField(blank=True)
     preview_image_url = models.URLField(blank=True, null=True)
     category    = models.CharField(max_length=100, blank=True)
@@ -148,11 +148,22 @@ class Template(models.Model):
         app_label = "core"
         indexes = [models.Index(fields=("source_organization_id", "source_tenant_id", "is_active"),
                                 name="core_template_scope_active")]
-        constraints = [models.CheckConstraint(
-            check=(models.Q(source_tenant_id__isnull=True, source_organization_id__isnull=True)
+        constraints = [
+            models.CheckConstraint(
+                check=(models.Q(source_tenant_id__isnull=True, source_organization_id__isnull=True)
                        | models.Q(source_tenant_id__isnull=False, source_organization_id__isnull=False)),
-            name="core_template_complete_owner",
-        )]
+                name="core_template_complete_owner",
+            ),
+            models.UniqueConstraint(
+                fields=("source_organization_id", "source_tenant_id", "slug"),
+                condition=models.Q(source_tenant_id__isnull=False),
+                name="core_template_owner_slug",
+            ),
+            models.UniqueConstraint(
+                fields=("slug",), condition=models.Q(is_published=True),
+                name="core_template_public_slug",
+            ),
+        ]
 
     def __str__(self):
         return self.name
